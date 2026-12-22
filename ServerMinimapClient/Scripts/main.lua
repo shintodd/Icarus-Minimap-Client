@@ -509,7 +509,7 @@ local function drawMinimap(canvas, pc, pawn)
                     local sx, sy = worldToScreen(c[1], c[2])
                     if insideBounds(sx, sy) then
                         local tex = getPng(pc, "cave_" .. tostring(tier))
-                        drawTexCentered(canvas, tex, sx, sy, 14, 14, 0, 1, 1, 1, 0.95)
+                        drawTexCentered(canvas, tex, sx, sy, 20, 20, 0, 1, 1, 1, 1.0)
                     end
                 end
             end
