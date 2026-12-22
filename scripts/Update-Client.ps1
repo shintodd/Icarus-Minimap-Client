@@ -4,7 +4,8 @@
 #>
 param(
     [string]$Repo   = "shintodd/Icarus-Minimap-Client",
-    [string]$Branch = "main"
+    [string]$Branch = "main",
+    [switch]$Force
 )
 $ErrorActionPreference = "Stop"
 
@@ -51,11 +52,19 @@ if (-not (Test-Path (Split-Path $DstMod -Parent))) {
 }
 
 $manifestUrl = "$RawBase/manifest.json"
-Write-Host "Fetching manifest..." -ForegroundColor Yellow
+Write-Host "Checking GitHub for updates..." -ForegroundColor Yellow
 $manifestRaw = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }).Content
 $manifest = $manifestRaw.TrimStart([char]0xFEFF) | ConvertFrom-Json
 
-Write-Host "Version: $($manifest.version)" -ForegroundColor Green
+$verFile = [System.IO.Path]::Combine($DstMod, ".version")
+$localVer = if (Test-Path $verFile) { (Get-Content $verFile -Raw).Trim() } else { "" }
+if (-not $Force -and $localVer -and $localVer -eq $manifest.version) {
+    Write-Host "Already up to date (v$localVer)." -ForegroundColor Green
+    exit 0
+}
+
+$fromTxt = if ($localVer) { "v$localVer -> " } else { "" }
+Write-Host "Updating ${fromTxt}v$($manifest.version) ($($manifest.files.Count) files)..." -ForegroundColor Green
 $count = 0
 foreach ($relPath in $manifest.files) {
     $url = "$RawBase/ServerMinimapClient/$relPath"
@@ -64,6 +73,16 @@ foreach ($relPath in $manifest.files) {
     if (-not (Test-Path $destDir)) { New-Item -ItemType Directory -Force -Path $destDir | Out-Null }
     Invoke-WebRequest -Uri $url -OutFile $destFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
     $count++
+}
+[System.IO.File]::WriteAllText($verFile, $manifest.version, (New-Object System.Text.UTF8Encoding($false)))
+
+# Ensure hot reload is enabled
+$IniPath = [System.IO.Path]::Combine((Split-Path (Split-Path $DstMod -Parent) -Parent), "UE4SS-settings.ini")
+if (Test-Path $IniPath) {
+    $ini = Get-Content $IniPath | ForEach-Object {
+        if ($_ -match "^\s*EnableHotReloadSystem\s*=") { "EnableHotReloadSystem = 1" } else { $_ }
+    }
+    $ini | Set-Content $IniPath -Encoding UTF8
 }
 
 # Remove legacy pak if present

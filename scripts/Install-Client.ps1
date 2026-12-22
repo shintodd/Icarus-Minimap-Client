@@ -110,8 +110,18 @@ if (Test-Path $OldPak) {
 $DstMod = [System.IO.Path]::Combine($ModsDir, "ServerMinimapClient")
 if (Test-Path $DstMod) { Remove-Item $DstMod -Recurse -Force }
 Copy-Item -Path $SrcMod -Destination $DstMod -Recurse -Force
-Write-Host "Installed ServerMinimapClient -> $DstMod" -ForegroundColor Green
+
+# Record installed version so Update-Minimap.bat skips unchanged files
+$ManifestPath = [System.IO.Path]::Combine($PkgRoot, "manifest.json")
+if (Test-Path $ManifestPath) {
+    $m = ([System.IO.File]::ReadAllText($ManifestPath).TrimStart([char]0xFEFF)) | ConvertFrom-Json
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($DstMod, ".version"), $m.version, (New-Object System.Text.UTF8Encoding($false)))
+    Write-Host "Installed ServerMinimapClient v$($m.version) -> $DstMod" -ForegroundColor Green
+} else {
+    Write-Host "Installed ServerMinimapClient -> $DstMod" -ForegroundColor Green
+}
 
 Write-Host "`nDone! Launch Icarus and join the server." -ForegroundColor Cyan
-Write-Host "Updates: run Update-Minimap.bat then press Ctrl + R in-game." -ForegroundColor Gray
-Write-Host "Hotkeys: F5 = Round/Off/Square | F10 = Rotate | Home/End = Zoom | K = Caves" -ForegroundColor Gray
+Write-Host "Tip: Set Display Mode to Borderless to avoid black blink on Alt+Tab." -ForegroundColor Gray
+Write-Host "Updates: run Update-Minimap.bat, then press Ctrl + R in-game." -ForegroundColor Gray
+Write-Host "Hotkeys: F5 = Round/Off/Square | F10 = Rotate | Home/End or PgUp/PgDn = Zoom | K = Caves" -ForegroundColor Gray
