@@ -1,0 +1,22 @@
+﻿{
+    "version":  "1.0.0",
+    "updated":  "2026-12-22T19:25:24Z",
+    "files":  [
+                  "enabled.txt",
+                  "icons/beacon_pin.png",
+                  "icons/cave_1.png",
+                  "icons/cave_2.png",
+                  "icons/cave_3.png",
+                  "icons/droppod_pin.png",
+                  "icons/mate_arrow.png",
+                  "icons/north_badge.png",
+                  "icons/ore_pin.png",
+                  "icons/player_arrow.png",
+                  "icons/T_MinimapRing.png",
+                  "icons/T_MinimapSquareFrame.png",
+                  "icons/waypoint_pin.png",
+                  "Scripts/caves_data.lua",
+                  "Scripts/config.lua",
+                  "Scripts/main.lua"
+              ]
+}
