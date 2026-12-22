@@ -17,10 +17,14 @@ return {
     rotateMap     = false,        -- false = North-up, true = camera-aligned
 
     -- Zoom (world radius in cm shown from center to edge)
-    radiusCm      = 50400,        -- 1 grid square (504 m) default
-    minRadiusCm   = 18000,
-    maxRadiusCm   = 180000,
-    zoomStep      = 0.78,         -- multiplier per press
+    radiusCm      = 36000,        -- slightly zoomed in (~360 m radius)
+    minRadiusCm   = 12000,        -- closest zoom (~120 m radius)
+    maxRadiusCm   = 180000,       -- widest zoom (~1800 m radius)
+    zoomStep      = 0.80,         -- multiplier per press
+
+    -- Optional secondary zoom keys (great for compact keyboards)
+    zoomInAltKey  = Key.PAGE_UP,
+    zoomOutAltKey = Key.PAGE_DOWN,
 
     -- Layers
     showCaves     = true,

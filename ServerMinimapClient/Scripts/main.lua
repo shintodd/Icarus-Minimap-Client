@@ -35,6 +35,38 @@ local TERRAIN_TO_CAVE_KEY = {
 }
 
 local WHITE_PATH = "/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"
+local PLAYER_ARROW_PATH = "/Game/Assets/2DArt/UI/Icons/Icon_PlayerP.Icon_PlayerP"
+
+-- Normalize Icarus ore Type.RowName -> icons/ore_<stem>.png
+local ORE_ALIAS = {
+    aluminium = "aluminium",
+    aluminum = "aluminium",
+    clay = "clay",
+    coal = "coal",
+    copper = "copper",
+    exotic = "exotic",
+    exotics = "exotic",
+    exotic_raw_uranium = "exotic_raw_uranium",
+    exotic_uranium = "exotic_raw_uranium",
+    exotic_red_raw = "exotic_red_raw",
+    exotic_red = "exotic_red_raw",
+    frozen_wood = "frozen_wood",
+    gold = "gold",
+    iron = "iron",
+    limestone = "limestone",
+    obsidian = "obsidian",
+    oxite = "oxite",
+    platinum = "platinum",
+    salt = "salt",
+    scoria = "scoria",
+    silicon = "silicon",
+    silica = "silicon",
+    stone = "stone",
+    sulfur = "sulfur",
+    super_cooled_ice = "super_cooled_ice",
+    ice = "super_cooled_ice",
+    titanium = "titanium",
+}
 
 -- Runtime state (cleared on level transitions / ClientRestart)
 local mode = config.initialMode or 1 -- 1 = square, 2 = round, 0 = off
@@ -48,6 +80,7 @@ local tileCache = {}
 local pngCache = {}
 local pngRetry = {}
 local whiteTex = nil
+local gamePlayerArrowTex = nil
 local stateActor = nil
 local drawHooked = false
 local waypoints = {} -- cached { { X, Y }, ... } updated every 1000ms
@@ -67,6 +100,7 @@ local function resetCaches()
     pngCache = {}
     pngRetry = {}
     whiteTex = nil
+    gamePlayerArrowTex = nil
     stateActor = nil
     waypoints = {}
     mapIcons = {}
@@ -152,6 +186,12 @@ local function getWhite()
     if valid(whiteTex) then return whiteTex end
     whiteTex = loadGameTexture(WHITE_PATH)
     return whiteTex
+end
+
+local function getGamePlayerArrow()
+    if valid(gamePlayerArrowTex) then return gamePlayerArrowTex end
+    gamePlayerArrowTex = loadGameTexture(PLAYER_ARROW_PATH)
+    return gamePlayerArrowTex
 end
 
 local function getPng(pc, name)
@@ -476,15 +516,20 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Teammate arrows (cyan)
+    -- Teammate arrows (real in-game player icon tinted cyan, fallback mate_arrow.png)
     local localName = getPlayerName(pc.PlayerState)
     local mates = collectTeammates(pc, localName)
-    local mateTex = getPng(pc, "mate_arrow")
+    local gameArrow = getGamePlayerArrow()
+    local mateTex = gameArrow or getPng(pc, "mate_arrow")
     for _, m in ipairs(mates) do
         local sx, sy = worldToScreen(m.X, m.Y)
         if insideBounds(sx, sy) then
             local mAngle = (m.Yaw or 0.0) + 90.0 + mapRotDeg
-            drawTexCentered(canvas, mateTex, sx, sy, 16, 16, mAngle, 1, 1, 1, 1)
+            if gameArrow then
+                drawTexCentered(canvas, mateTex, sx, sy, 18, 18, mAngle, 0.25, 0.88, 1.0, 1)
+            else
+                drawTexCentered(canvas, mateTex, sx, sy, 16, 16, mAngle, 1, 1, 1, 1)
+            end
         end
     end
 
@@ -500,7 +545,8 @@ local function drawMinimap(canvas, pc, pawn)
                 elseif ic.kind == "droppod" then
                     drawTexCentered(canvas, getPng(pc, "droppod_pin"), sx, sy, 15, 15, 0, 1, 1, 1, 1)
                 elseif ic.kind == "ore" then
-                    drawTexCentered(canvas, getPng(pc, "ore_pin"), sx, sy, 14, 14, 0, 1, 1, 1, 1)
+                    local oTex = ic.oreIcon and getPng(pc, "ore_" .. ic.oreIcon) or getPng(pc, "ore_pin")
+                    drawTexCentered(canvas, oTex, sx, sy, 20, 20, 0, 1, 1, 1, 1)
                 elseif ic.kind == "camp" then
                     drawRect(canvas, sx - 3.5, sy - 3.5, 7, 7, 1.0, 0.58, 0.16, 0.95)
                 else
@@ -535,10 +581,10 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Local player arrow (crisp white chevron at center)
-    local playerTex = getPng(pc, "player_arrow")
+    -- Local player arrow (real in-game player icon from Icarus, fallback player_arrow.png)
+    local playerTex = gameArrow or getPng(pc, "player_arrow")
     local selfAngle = rotateMap and 0.0 or (yaw + 90.0)
-    drawTexCentered(canvas, playerTex, cx, cy, 18, 18, selfAngle, 1, 1, 1, 1)
+    drawTexCentered(canvas, playerTex, cx, cy, 20, 20, selfAngle, 1, 1, 1, 1)
 
     -- Gold-trimmed dark charcoal frame (square or round)
     local frameName = (mode == 2) and "T_MinimapRing" or "T_MinimapSquareFrame"
@@ -670,6 +716,18 @@ RegisterKeyBind(config.zoomOutKey, function()
     radiusCm = math.min(config.maxRadiusCm, radiusCm / config.zoomStep)
 end)
 
+if config.zoomInAltKey then
+    RegisterKeyBind(config.zoomInAltKey, function()
+        radiusCm = math.max(config.minRadiusCm, radiusCm * config.zoomStep)
+    end)
+end
+
+if config.zoomOutAltKey then
+    RegisterKeyBind(config.zoomOutAltKey, function()
+        radiusCm = math.min(config.maxRadiusCm, radiusCm / config.zoomStep)
+    end)
+end
+
 RegisterKeyBind(config.toggleCaves, function()
     showCaves = not showCaves
 end)
@@ -752,8 +810,20 @@ LoopAsync(1000, function()
                                     if (dx * dx + dy * dy) < (250 * 250) then dup = true; break end
                                 end
                             end
+                            local oreIcon = nil
+                            if kind == "ore" and okOwner and valid(owner) then
+                                local okT, tn = pcall(function() return owner.Type.RowName:ToString() end)
+                                if okT and type(tn) == "string" and tn ~= "" and tn ~= "None" then
+                                    local key = string.lower(tn)
+                                    oreIcon = ORE_ALIAS[key]
+                                    if not loggedRows["ore:" .. tn] then
+                                        loggedRows["ore:" .. tn] = true
+                                        print("[ServerMinimapClient] DeepMine ore: " .. tn .. " -> " .. tostring(oreIcon or "fallback"))
+                                    end
+                                end
+                            end
                             if not dup then
-                                table.insert(icons, { X = loc.X, Y = loc.Y, kind = kind, row = row })
+                                table.insert(icons, { X = loc.X, Y = loc.Y, kind = kind, row = row, oreIcon = oreIcon })
                             end
                         end
                         end
