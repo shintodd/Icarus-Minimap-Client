@@ -52,7 +52,8 @@ if (-not (Test-Path (Split-Path $DstMod -Parent))) {
 
 $manifestUrl = "$RawBase/manifest.json"
 Write-Host "Fetching manifest..." -ForegroundColor Yellow
-$manifest = Invoke-RestMethod -Uri $manifestUrl -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
+$manifestRaw = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }).Content
+$manifest = $manifestRaw.TrimStart([char]0xFEFF) | ConvertFrom-Json
 
 Write-Host "Version: $($manifest.version)" -ForegroundColor Green
 $count = 0
