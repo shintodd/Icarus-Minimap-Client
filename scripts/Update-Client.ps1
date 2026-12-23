@@ -3,8 +3,9 @@
     Updates ServerMinimapClient directly from GitHub raw URLs and repairs UE4SS-settings.ini (no BOM).
 #>
 param(
-    [string]$Repo   = "shintodd/Icarus-Minimap-Client",
-    [string]$Branch = "main",
+    [string]$Repo       = "shintodd/Icarus-Minimap-Client",
+    [string]$Branch     = "main",
+    [string]$IcarusRoot = "",
     [switch]$Force
 )
 $ErrorActionPreference = "Stop"
@@ -49,10 +50,11 @@ function Find-IcarusRoot {
 
 Write-Host "=== Icarus Minimap - Updater ($Repo@$Branch) ===" -ForegroundColor Cyan
 
-$IcarusRoot = Find-IcarusRoot
+if (-not $IcarusRoot) { $IcarusRoot = Find-IcarusRoot }
 if (-not $IcarusRoot) {
     $IcarusRoot = Read-Host "Enter Icarus install folder (containing Icarus\Binaries\Win64)"
 }
+$IcarusRoot = $IcarusRoot.Trim().Trim('"')
 $Ue4ssDir = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Binaries\Win64\ue4ss")
 $ModsDir  = [System.IO.Path]::Combine($Ue4ssDir, "Mods")
 $DstMod   = [System.IO.Path]::Combine($ModsDir, "ServerMinimapClient")
@@ -93,7 +95,7 @@ $manifestRaw = (Invoke-WebRequest -Uri $manifestUrl -UseBasicParsing -Headers @{
 $manifest = $manifestRaw.TrimStart([char]0xFEFF) | ConvertFrom-Json
 
 $verFile = [System.IO.Path]::Combine($DstMod, ".version")
-$localVer = if (Test-Path $verFile) { (Get-Content $verFile -Raw).Trim() } else { "" }
+$localVer = if (Test-Path $verFile) { ("" + (Get-Content $verFile -Raw)).Trim() } else { "" }
 if (-not $Force -and $localVer -and $localVer -eq $manifest.version) {
     Write-Host "Already up to date (v$localVer). Repaired UE4SS config." -ForegroundColor Green
     exit 0

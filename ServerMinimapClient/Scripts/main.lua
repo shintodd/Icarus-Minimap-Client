@@ -7,7 +7,8 @@
 --   - Cooldown-guarded texture loading (never calls LoadAsset or FindFirstOf per frame)
 --   - Automatic error circuit-breaker
 
-local UEHelpers = require("UEHelpers")
+local okUE, UEHelpers = pcall(require, "UEHelpers")
+if not okUE then UEHelpers = nil end
 local config = require("config")
 local okCaves, cavesByMap = pcall(require, "caves_data")
 if not okCaves or type(cavesByMap) ~= "table" then
@@ -89,7 +90,8 @@ local arrowRetry = 0
 local waypoints = {}
 local mapIcons = {}
 local teammates = {}
-local nextScanAt = 0
+local nextWpAt = 0
+local nextIconAt = 0
 local nextMateAt = 0
 local drawErrors = 0
 local drawPausedUntil = 0
@@ -114,13 +116,15 @@ local function resetCaches()
     waypoints = {}
     mapIcons = {}
     teammates = {}
-    nextScanAt = os.clock() + 3.0 -- let world finish streaming before first scan
-    nextMateAt = os.clock() + 2.0
+    local now = os.clock()
+    nextWpAt = now + 2.5
+    nextIconAt = now + 3.5 -- let world finish streaming before first full icon scan
+    nextMateAt = now + 2.0
     drawErrors = 0
 end
 
 local function getLocalPC()
-    local engine = UEHelpers.GetEngine()
+    local engine = (UEHelpers and UEHelpers.GetEngine) and UEHelpers.GetEngine() or FindFirstOf("Engine")
     if not valid(engine) then return nil end
     local gv = engine.GameViewport
     if not valid(gv) then return nil end
@@ -179,7 +183,9 @@ local function ensureTerrain(worldName)
         waypoints = {}
         mapIcons = {}
         teammates = {}
-        nextScanAt = os.clock() + 2.5
+        local now = os.clock()
+        nextWpAt = now + 2.0
+        nextIconAt = now + 3.0
         if t and TERRAIN_TILES[t] then
             local prefix = TERRAIN_TILES[t]
             tilePath = string.format("/Game/PROC/MapTextures/%s/%s_x%%d_y%%d.%s_x%%d_y%%d", t, prefix, prefix)
@@ -334,7 +340,7 @@ local function refreshTeammates(pc)
     teammates = list
 end
 
-local function refreshWorldIcons()
+local function refreshWaypoints()
     local wpList = {}
     local okWps, wps = pcall(FindAllOf, "IcarusWaypointActor")
     if okWps and wps then
@@ -348,7 +354,10 @@ local function refreshWorldIcons()
         end
     end
     waypoints = wpList
+end
 
+local function refreshWorldIcons()
+    local wpList = waypoints
     local icons = {}
     local okIc, comps = pcall(FindAllOf, "IcarusMapIconComponent")
     if okIc and comps then
@@ -697,8 +706,12 @@ local function onDrawHUD(ctx)
             nextMateAt = now + 0.5
             pcall(refreshTeammates, pc)
         end
-        if now >= nextScanAt then
-            nextScanAt = now + 1.5
+        if now >= nextWpAt then
+            nextWpAt = now + 2.5
+            pcall(refreshWaypoints)
+        end
+        if now >= nextIconAt then
+            nextIconAt = now + 5.0
             pcall(refreshWorldIcons)
         end
 
@@ -799,4 +812,4 @@ bindKey(config.toggleCaves, function()
     showCaves = not showCaves
 end)
 
-print("[ServerMinimapClient] Loaded v1.2.2 (crash-safe on-thread HUD).")
+print("[ServerMinimapClient] Loaded v1.2.3 (crash-safe on-thread HUD).")

@@ -4,6 +4,9 @@
     Writes UTF-8 WITHOUT BOM to UE4SS-settings.ini and mods.txt, disables
     bUseUObjectArrayCache (prevents Icarus startup crashes), and installs ServerMinimapClient.
 #>
+param(
+    [string]$IcarusRoot = ""
+)
 $ErrorActionPreference = "Stop"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
@@ -51,10 +54,11 @@ if (-not (Test-Path $SrcMod)) {
     throw "ServerMinimapClient folder missing next to Setup-1Click.bat. Extract the full zip first."
 }
 
-$IcarusRoot = Find-IcarusRoot
+if (-not $IcarusRoot) { $IcarusRoot = Find-IcarusRoot }
 if (-not $IcarusRoot) {
     $IcarusRoot = Read-Host "Enter Icarus install folder (containing Icarus\Binaries\Win64)"
 }
+$IcarusRoot = $IcarusRoot.Trim().Trim('"')
 $Win64 = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Binaries\Win64")
 if (-not (Test-Path ([System.IO.Path]::Combine($Win64, "Icarus-Win64-Shipping.exe")))) {
     throw "Icarus-Win64-Shipping.exe not found at $Win64"
@@ -72,8 +76,9 @@ if (Test-Path $OldProxy) {
     Write-Host "Disabled conflicting legacy proxy xinput1_3.dll -> xinput1_3.dll.bak" -ForegroundColor Yellow
 }
 
-# Install RE-UE4SS v4.0.0 stable if missing
-if (-not (Test-Path $Dwmapi) -or -not (Test-Path $ModsDir)) {
+# Install RE-UE4SS v4.0.0 stable if missing or incomplete
+$Ue4ssDll = [System.IO.Path]::Combine($Ue4ssDir, "UE4SS.dll")
+if (-not (Test-Path $Dwmapi) -or -not (Test-Path $Ue4ssDll) -or -not (Test-Path $ModsDir)) {
     Write-Host "Downloading RE-UE4SS v4.0.0..." -ForegroundColor Yellow
     $zipUrl = "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip"
     $tmpZip = [System.IO.Path]::Combine($env:TEMP, "UE4SS_v4.0.0.zip")
