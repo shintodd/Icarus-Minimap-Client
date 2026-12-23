@@ -5,13 +5,14 @@
     bUseUObjectArrayCache (prevents Icarus startup crashes), and installs ServerMinimapClient.
 #>
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $PkgRoot   = Split-Path $PSScriptRoot -Parent
 $SrcMod    = [System.IO.Path]::Combine($PkgRoot, "ServerMinimapClient")
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-LinesNoBom([string]$Path, [string[]]$Lines) {
-    $text = ($Lines -join "`r`n") + "`r`n"
+    $text = (($Lines -join "`r`n").TrimEnd("`r", "`n")) + "`r`n"
     [System.IO.File]::WriteAllText($Path, $text, $Utf8NoBom)
 }
 
@@ -63,6 +64,13 @@ Write-Host "Found Icarus: $IcarusRoot" -ForegroundColor Green
 $Ue4ssDir = [System.IO.Path]::Combine($Win64, "ue4ss")
 $ModsDir  = [System.IO.Path]::Combine($Ue4ssDir, "Mods")
 $Dwmapi   = [System.IO.Path]::Combine($Win64, "dwmapi.dll")
+
+# Disable conflicting legacy UE4SS proxy (xinput1_3.dll + dwmapi.dll together crashes on launch)
+$OldProxy = [System.IO.Path]::Combine($Win64, "xinput1_3.dll")
+if (Test-Path $OldProxy) {
+    Rename-Item -Path $OldProxy -NewName "xinput1_3.dll.bak" -Force -ErrorAction SilentlyContinue
+    Write-Host "Disabled conflicting legacy proxy xinput1_3.dll -> xinput1_3.dll.bak" -ForegroundColor Yellow
+}
 
 # Install RE-UE4SS v4.0.0 stable if missing
 if (-not (Test-Path $Dwmapi) -or -not (Test-Path $ModsDir)) {

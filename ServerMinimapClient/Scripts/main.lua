@@ -668,7 +668,13 @@ local function onDrawHUD(ctx)
         if not valid(h) then return end
         local canvas = h.Canvas
         if not valid(canvas) then return end
-        local pc = getLocalPC()
+        local pc = nil
+        local okPO, po = pcall(function() return h.PlayerOwner end)
+        if okPO and valid(po) and po:IsLocalPlayerController() then
+            pc = po
+        else
+            pc = getLocalPC()
+        end
         if not pc then return end
         local worldName = getWorldName(pc)
         if isMenuWorld(worldName) then return end
@@ -749,12 +755,12 @@ local function hookLoop()
 end
 ExecuteWithDelay(3000, hookLoop)
 
--- Safety hooks for level transitions
-RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
+-- Safety hooks for level transitions (pcall-guarded for slow-loading systems)
+pcall(RegisterHook, "/Script/Engine.PlayerController:ClientRestart", function()
     resetCaches()
 end)
 
-RegisterInitGameStatePostHook(function()
+pcall(RegisterInitGameStatePostHook, function()
     resetCaches()
 end)
 
@@ -793,4 +799,4 @@ bindKey(config.toggleCaves, function()
     showCaves = not showCaves
 end)
 
-print("[ServerMinimapClient] Loaded v1.2.1 (crash-safe on-thread HUD).")
+print("[ServerMinimapClient] Loaded v1.2.2 (crash-safe on-thread HUD).")

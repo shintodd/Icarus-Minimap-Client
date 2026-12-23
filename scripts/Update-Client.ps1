@@ -8,12 +8,13 @@ param(
     [switch]$Force
 )
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $RawBase   = "https://raw.githubusercontent.com/$Repo/$Branch"
 $Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 
 function Write-LinesNoBom([string]$Path, [string[]]$Lines) {
-    $text = ($Lines -join "`r`n") + "`r`n"
+    $text = (($Lines -join "`r`n").TrimEnd("`r", "`n")) + "`r`n"
     [System.IO.File]::WriteAllText($Path, $text, $Utf8NoBom)
 }
 
