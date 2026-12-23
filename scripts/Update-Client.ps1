@@ -114,5 +114,13 @@ foreach ($relPath in $manifest.files) {
 $OldPak = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Content\Paks\mods\ServerMinimap_P.pak")
 if (Test-Path $OldPak) { Remove-Item $OldPak -Force }
 
+# Keep local updater/installer scripts in sync for future updates
+foreach ($sf in @("Install-Client.ps1", "Update-Client.ps1")) {
+    $localScript = [System.IO.Path]::Combine($PSScriptRoot, $sf)
+    try {
+        Invoke-WebRequest -Uri "$RawBase/scripts/$sf" -OutFile $localScript -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
+    } catch {}
+}
+
 Write-Host "Updated $count files -> $DstMod (v$($manifest.version))" -ForegroundColor Green
 Write-Host "If Icarus is running, press Ctrl + R in-game (or restart once if UE4SS-settings.ini changed)." -ForegroundColor Cyan

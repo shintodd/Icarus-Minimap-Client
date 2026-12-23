@@ -662,9 +662,6 @@ local function onDrawHUD(ctx)
     if mode == 0 then return end
     local now = os.clock()
     if now < drawPausedUntil then return end
-    -- Guard against double-draw if both base AHUD and BP_TreeHUD fire on the same frame
-    if (now - lastDrawClock) < 0.002 then return end
-    lastDrawClock = now
 
     local ok, err = pcall(function()
         local h = ctx:get()
@@ -685,6 +682,10 @@ local function onDrawHUD(ctx)
 
         local pawn = pc.AcknowledgedPawn or pc.Pawn
         if not valid(pawn) then return end
+
+        -- Guard against double-draw if both base AHUD and BP_TreeHUD fire on the same frame
+        if (now - lastDrawClock) < 0.002 then return end
+        lastDrawClock = now
 
         if now >= nextMateAt then
             nextMateAt = now + 0.5
@@ -757,39 +758,39 @@ RegisterInitGameStatePostHook(function()
     resetCaches()
 end)
 
--- Hotkeys
-RegisterKeyBind(config.cycleShapeKey, function()
+-- Hotkeys (pcall-guarded)
+local function bindKey(k, fn)
+    if k then pcall(RegisterKeyBind, k, fn) end
+end
+
+bindKey(config.cycleShapeKey, function()
     if mode == 1 then mode = 2
     elseif mode == 2 then mode = 0
     else mode = 1 end
 end)
 
-RegisterKeyBind(config.toggleRotKey, function()
+bindKey(config.toggleRotKey, function()
     rotateMap = not rotateMap
 end)
 
-RegisterKeyBind(config.zoomInKey, function()
+bindKey(config.zoomInKey, function()
     radiusCm = math.max(config.minRadiusCm, radiusCm * config.zoomStep)
 end)
 
-RegisterKeyBind(config.zoomOutKey, function()
+bindKey(config.zoomOutKey, function()
     radiusCm = math.min(config.maxRadiusCm, radiusCm / config.zoomStep)
 end)
 
-if config.zoomInAltKey then
-    RegisterKeyBind(config.zoomInAltKey, function()
-        radiusCm = math.max(config.minRadiusCm, radiusCm * config.zoomStep)
-    end)
-end
+bindKey(config.zoomInAltKey, function()
+    radiusCm = math.max(config.minRadiusCm, radiusCm * config.zoomStep)
+end)
 
-if config.zoomOutAltKey then
-    RegisterKeyBind(config.zoomOutAltKey, function()
-        radiusCm = math.min(config.maxRadiusCm, radiusCm / config.zoomStep)
-    end)
-end
+bindKey(config.zoomOutAltKey, function()
+    radiusCm = math.min(config.maxRadiusCm, radiusCm / config.zoomStep)
+end)
 
-RegisterKeyBind(config.toggleCaves, function()
+bindKey(config.toggleCaves, function()
     showCaves = not showCaves
 end)
 
-print("[ServerMinimapClient] Loaded v1.2.0 (crash-safe on-thread HUD).")
+print("[ServerMinimapClient] Loaded v1.2.1 (crash-safe on-thread HUD).")
