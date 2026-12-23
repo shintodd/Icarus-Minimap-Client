@@ -1,12 +1,19 @@
 <#
 .SYNOPSIS
     1-Click client installer for Icarus Native Minimap HUD (UE4SS-only, no .pak needed).
-    Enables UE4SS hot reload (Ctrl+R) and installs ServerMinimapClient.
+    Writes UTF-8 WITHOUT BOM to UE4SS-settings.ini and mods.txt, disables
+    bUseUObjectArrayCache (prevents Icarus startup crashes), and installs ServerMinimapClient.
 #>
 $ErrorActionPreference = "Stop"
 
-$PkgRoot = Split-Path $PSScriptRoot -Parent
-$SrcMod  = [System.IO.Path]::Combine($PkgRoot, "ServerMinimapClient")
+$PkgRoot   = Split-Path $PSScriptRoot -Parent
+$SrcMod    = [System.IO.Path]::Combine($PkgRoot, "ServerMinimapClient")
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-LinesNoBom([string]$Path, [string[]]$Lines) {
+    $text = ($Lines -join "`r`n") + "`r`n"
+    [System.IO.File]::WriteAllText($Path, $text, $Utf8NoBom)
+}
 
 function Find-IcarusRoot {
     $candidates = @()
@@ -74,32 +81,36 @@ if (-not (Test-Path $Dwmapi) -or -not (Test-Path $ModsDir)) {
     Write-Host "RE-UE4SS already installed at $Win64" -ForegroundColor Green
 }
 
-# Enable UE4SS hot reload (Ctrl + R in-game)
+# Apply crash-safe UE4SS-settings.ini flags WITHOUT UTF-8 BOM
 $IniPath = [System.IO.Path]::Combine($Ue4ssDir, "UE4SS-settings.ini")
 if (Test-Path $IniPath) {
-    $ini = Get-Content $IniPath
-    $ini = $ini | ForEach-Object {
-        if ($_ -match "^\s*EnableHotReloadSystem\s*=") { "EnableHotReloadSystem = 1" } else { $_ }
+    $rawIni = [System.IO.File]::ReadAllText($IniPath).TrimStart([char]0xFEFF)
+    $lines = $rawIni -split "\r?\n" | ForEach-Object {
+        if ($_ -match "^\s*bUseUObjectArrayCache\s*=") { "bUseUObjectArrayCache = false" }
+        elseif ($_ -match "^\s*EnableHotReloadSystem\s*=") { "EnableHotReloadSystem = 1" }
+        elseif ($_ -match "^\s*ConsoleEnabled\s*=") { "ConsoleEnabled = 0" }
+        elseif ($_ -match "^\s*GuiConsoleEnabled\s*=") { "GuiConsoleEnabled = 0" }
+        else { $_ }
     }
-    $ini | Set-Content $IniPath -Encoding UTF8
-    Write-Host "Enabled hot reload (Ctrl + R) in UE4SS-settings.ini" -ForegroundColor Green
+    Write-LinesNoBom $IniPath $lines
+    Write-Host "Configured UE4SS-settings.ini (bUseUObjectArrayCache=false, no BOM)" -ForegroundColor Green
 }
 
-# Disable stock cheat/console mods in mods.txt if present
+# Disable stock cheat/console mods in mods.txt WITHOUT UTF-8 BOM
 $ModsTxt = [System.IO.Path]::Combine($ModsDir, "mods.txt")
 if (Test-Path $ModsTxt) {
-    $content = Get-Content $ModsTxt
-    $updated = $content | ForEach-Object {
+    $rawMods = [System.IO.File]::ReadAllText($ModsTxt).TrimStart([char]0xFEFF)
+    $updated = $rawMods -split "\r?\n" | ForEach-Object {
         if ($_ -match "^\s*(CheatManagerEnablerMod|ConsoleCommandsMod|ConsoleEnablerMod)\s*:\s*1") {
             $_ -replace ":\s*1", ": 0"
         } else {
             $_
         }
     }
-    $updated | Set-Content $ModsTxt -Encoding UTF8
+    Write-LinesNoBom $ModsTxt $updated
 }
 
-# Remove legacy ServerMinimap_P.pak if an older setup left one behind (prevents "Mods Detected" popup)
+# Remove legacy ServerMinimap_P.pak if an older setup left one behind
 $OldPak = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Content\Paks\mods\ServerMinimap_P.pak")
 if (Test-Path $OldPak) {
     Remove-Item $OldPak -Force
@@ -111,11 +122,10 @@ $DstMod = [System.IO.Path]::Combine($ModsDir, "ServerMinimapClient")
 if (Test-Path $DstMod) { Remove-Item $DstMod -Recurse -Force }
 Copy-Item -Path $SrcMod -Destination $DstMod -Recurse -Force
 
-# Record installed version so Update-Minimap.bat skips unchanged files
 $ManifestPath = [System.IO.Path]::Combine($PkgRoot, "manifest.json")
 if (Test-Path $ManifestPath) {
     $m = ([System.IO.File]::ReadAllText($ManifestPath).TrimStart([char]0xFEFF)) | ConvertFrom-Json
-    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($DstMod, ".version"), $m.version, (New-Object System.Text.UTF8Encoding($false)))
+    [System.IO.File]::WriteAllText([System.IO.Path]::Combine($DstMod, ".version"), $m.version, $Utf8NoBom)
     Write-Host "Installed ServerMinimapClient v$($m.version) -> $DstMod" -ForegroundColor Green
 } else {
     Write-Host "Installed ServerMinimapClient -> $DstMod" -ForegroundColor Green

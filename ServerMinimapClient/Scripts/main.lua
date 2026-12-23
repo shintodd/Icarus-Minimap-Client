@@ -1,9 +1,11 @@
 -- ServerMinimapClient/Scripts/main.lua
 -- RE-UE4SS v4.0.0 native UCanvas minimap HUD for Icarus (UE 4.27).
--- Uses Icarus's built-in 8x8 VisualMapTex_* terrain tiles (D_WorldData bounds),
--- loose PNG icons via KismetRenderingLibrary:ImportFileAsTexture2D, crisp
--- gold-trimmed charcoal square/round frames, red 'N' badge, white player arrow,
--- 707 caves (caves_data.lua), and live teammates (GameState + BP_MinimapStateActor).
+-- Crash-safe architecture:
+--   - Zero background LoopAsync GUObjectArray scans during loading/menu
+--   - Hooks HUD:ReceiveDrawHUD via ExecuteWithDelay(3000) until Blueprint HUD is found
+--   - All waypoint/icon/teammate refreshes run strictly on-thread on a 1s timer when fully in-world
+--   - Cooldown-guarded texture loading (never calls LoadAsset or FindFirstOf per frame)
+--   - Automatic error circuit-breaker
 
 local UEHelpers = require("UEHelpers")
 local config = require("config")
@@ -69,9 +71,9 @@ local ORE_ALIAS = {
 }
 
 -- Runtime state (cleared on level transitions / ClientRestart)
-local mode = config.initialMode or 1 -- 1 = square, 2 = round, 0 = off
+local mode = config.initialMode or 2 -- 1 = square, 2 = round, 0 = off
 local rotateMap = config.rotateMap and true or false
-local radiusCm = config.radiusCm or 50400
+local radiusCm = config.radiusCm or 36000
 local showCaves = config.showCaves ~= false
 
 local currentTerrain = nil
@@ -80,12 +82,18 @@ local tileCache = {}
 local pngCache = {}
 local pngRetry = {}
 local whiteTex = nil
+local whiteRetry = 0
 local gamePlayerArrowTex = nil
-local stateActor = nil
-local drawHooked = false
-local waypoints = {} -- cached { { X, Y }, ... } updated every 1000ms
-local mapIcons = {}  -- cached real-map IcarusMapIconComponent items updated every 1000ms
-local loggedRows = {}
+local arrowRetry = 0
+
+local waypoints = {}
+local mapIcons = {}
+local teammates = {}
+local nextScanAt = 0
+local nextMateAt = 0
+local drawErrors = 0
+local drawPausedUntil = 0
+local lastDrawClock = 0
 
 local function valid(obj)
     if obj == nil then return false end
@@ -100,11 +108,15 @@ local function resetCaches()
     pngCache = {}
     pngRetry = {}
     whiteTex = nil
+    whiteRetry = 0
     gamePlayerArrowTex = nil
-    stateActor = nil
+    arrowRetry = 0
     waypoints = {}
     mapIcons = {}
-    loggedRows = {}
+    teammates = {}
+    nextScanAt = os.clock() + 3.0 -- let world finish streaming before first scan
+    nextMateAt = os.clock() + 2.0
+    drawErrors = 0
 end
 
 local function getLocalPC()
@@ -164,10 +176,14 @@ local function ensureTerrain(worldName)
     if t ~= currentTerrain then
         currentTerrain = t
         tileCache = {}
+        waypoints = {}
+        mapIcons = {}
+        teammates = {}
+        nextScanAt = os.clock() + 2.5
         if t and TERRAIN_TILES[t] then
             local prefix = TERRAIN_TILES[t]
             tilePath = string.format("/Game/PROC/MapTextures/%s/%s_x%%d_y%%d.%s_x%%d_y%%d", t, prefix, prefix)
-            print("[ServerMinimapClient] Active terrain: " .. t .. " (" .. prefix .. ")")
+            print("[ServerMinimapClient] Active terrain: " .. t)
         else
             tilePath = nil
         end
@@ -184,12 +200,18 @@ end
 
 local function getWhite()
     if valid(whiteTex) then return whiteTex end
+    local now = os.clock()
+    if now < whiteRetry then return nil end
+    whiteRetry = now + 3.0
     whiteTex = loadGameTexture(WHITE_PATH)
     return whiteTex
 end
 
 local function getGamePlayerArrow()
     if valid(gamePlayerArrowTex) then return gamePlayerArrowTex end
+    local now = os.clock()
+    if now < arrowRetry then return nil end
+    arrowRetry = now + 5.0
     gamePlayerArrowTex = loadGameTexture(PLAYER_ARROW_PATH)
     return gamePlayerArrowTex
 end
@@ -198,7 +220,7 @@ local function getPng(pc, name)
     local cached = pngCache[name]
     if valid(cached) then return cached end
     local now = os.clock()
-    if pngRetry[name] and (now - pngRetry[name]) < 1.0 then return nil end
+    if pngRetry[name] and (now - pngRetry[name]) < 2.0 then return nil end
     pngRetry[name] = now
     local ok, tex = pcall(function()
         local lib = StaticFindObject("/Script/Engine.Default__KismetRenderingLibrary")
@@ -260,19 +282,6 @@ local function worldToGrid(wx, wy)
     return (wx - WORLD_MIN) / TILE_SIZE, (wy - WORLD_MIN) / TILE_SIZE
 end
 
-local function parsePlayersPayload(payload)
-    local out = {}
-    if type(payload) ~= "string" or payload == "" then return out end
-    for entry in string.gmatch(payload, "([^;]+)") do
-        local name, xs, ys, yaws = entry:match("^([^|]+)|([^|]+)|([^|]+)|([^|]+)$")
-        local x, y, yaw = tonumber(xs), tonumber(ys), tonumber(yaws)
-        if name and x and y then
-            table.insert(out, { name = name, X = x, Y = y, Yaw = yaw or 0.0 })
-        end
-    end
-    return out
-end
-
 local function getPlayerName(ps)
     if not valid(ps) then return "" end
     local ok, pn = pcall(function() return ps:GetPlayerName() end)
@@ -284,27 +293,21 @@ local function getPlayerName(ps)
     return ""
 end
 
-local function collectTeammates(pc, localName)
+local function classifyIconRow(rowName)
+    local r = string.lower(rowName or "")
+    if r == "" or r == "none" then return "skip" end
+    if r == "waypoint" or r:find("ping") then return "waypoint" end
+    if r == "portable_beacon" or r:find("beacon") then return "beacon" end
+    if r == "dropship" or r:find("pod") then return "droppod" end
+    if r == "deepveinoredeposit" or r:find("drill") then return "ore" end
+    if r:find("bed") or r:find("campfire") or r:find("respawn") then return "camp" end
+    return "skip"
+end
+
+-- Safe on-thread periodic refresh (runs only when fully in-world, never during load/menu)
+local function refreshTeammates(pc)
     local list = {}
-    local seen = {}
-
-    if not valid(stateActor) then
-        local found = FindFirstOf("BP_MinimapStateActor_C")
-        if valid(found) then stateActor = found end
-    end
-    if valid(stateActor) then
-        local okP, payload = pcall(function() return stateActor.PlayersJson end)
-        if okP and payload then
-            local raw = type(payload) == "string" and payload or (payload.ToString and payload:ToString() or "")
-            for _, p in ipairs(parsePlayersPayload(raw)) do
-                if p.name ~= localName then
-                    table.insert(list, p)
-                    seen[p.name] = true
-                end
-            end
-        end
-    end
-
+    local localName = getPlayerName(pc.PlayerState)
     local okW, world = pcall(function() return pc:GetWorld() end)
     local gs = okW and valid(world) and world.GameState
     if valid(gs) and gs.PlayerArray then
@@ -315,22 +318,91 @@ local function collectTeammates(pc, localName)
             if valid(ps) then
                 local name = getPlayerName(ps)
                 if name == "" then name = "Player_" .. tostring(i) end
-                if name ~= localName and not seen[name] then
+                if name ~= localName then
                     local pawn = ps.PawnPrivate
                     if valid(pawn) then
                         local okL, loc = pcall(function() return pawn:K2_GetActorLocation() end)
                         if okL and loc then
                             local okR, rot = pcall(function() return pawn:K2_GetActorRotation() end)
                             table.insert(list, { name = name, X = loc.X, Y = loc.Y, Yaw = (okR and rot and rot.Yaw) or 0.0 })
-                            seen[name] = true
                         end
                     end
                 end
             end
         end
     end
+    teammates = list
+end
 
-    return list
+local function refreshWorldIcons()
+    local wpList = {}
+    local okWps, wps = pcall(FindAllOf, "IcarusWaypointActor")
+    if okWps and wps then
+        for _, wp in ipairs(wps) do
+            if valid(wp) then
+                local okL, loc = pcall(function() return wp:K2_GetActorLocation() end)
+                if okL and loc then
+                    table.insert(wpList, { X = loc.X, Y = loc.Y })
+                end
+            end
+        end
+    end
+    waypoints = wpList
+
+    local icons = {}
+    local okIc, comps = pcall(FindAllOf, "IcarusMapIconComponent")
+    if okIc and comps then
+        for _, comp in ipairs(comps) do
+            if valid(comp) then
+                local row = ""
+                local okR, rn = pcall(function() return comp.MapIconData.RowName:ToString() end)
+                if okR and type(rn) == "string" then row = rn end
+                local kind = classifyIconRow(row)
+                if kind ~= "skip" then
+                    local visible = true
+                    local okV, bv = pcall(function() return comp.bIsVisible end)
+                    if okV and bv == false then visible = false end
+                    local okS, bs = pcall(function() return comp.bShowOnMap end)
+                    if okS and bs == false then visible = false end
+                    local okH, bh = pcall(function() return comp.bHidden end)
+                    if okH and bh == true then visible = false end
+
+                    if visible then
+                        local loc = nil
+                        local okOwner, owner = pcall(function() return comp:GetOwner() end)
+                        if okOwner and valid(owner) then
+                            local okL, l = pcall(function() return owner:K2_GetActorLocation() end)
+                            if okL and l then loc = l end
+                        end
+                        if not loc then
+                            local okCL, cl = pcall(function() return comp:K2_GetComponentLocation() end)
+                            if okCL and cl then loc = cl end
+                        end
+                        if loc then
+                            local dup = false
+                            if kind == "waypoint" then
+                                for _, wp in ipairs(wpList) do
+                                    local dx, dy = loc.X - wp.X, loc.Y - wp.Y
+                                    if (dx * dx + dy * dy) < (250 * 250) then dup = true; break end
+                                end
+                            end
+                            local oreIcon = nil
+                            if kind == "ore" and okOwner and valid(owner) then
+                                local okT, tn = pcall(function() return owner.Type.RowName:ToString() end)
+                                if okT and type(tn) == "string" and tn ~= "" and tn ~= "None" then
+                                    oreIcon = ORE_ALIAS[string.lower(tn)]
+                                end
+                            end
+                            if not dup then
+                                table.insert(icons, { X = loc.X, Y = loc.Y, kind = kind, oreIcon = oreIcon })
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    mapIcons = icons
 end
 
 local function drawMinimap(canvas, pc, pawn)
@@ -351,7 +423,6 @@ local function drawMinimap(canvas, pc, pawn)
     local cx = x0 + half
     local cy = y0 + half
 
-    -- Heading rotation in radians (0 = North-up; camera-aligned rotates map so facing = UP)
     local mapRotDeg = rotateMap and (-yaw - 90.0) or 0.0
     local mapRotRad = math.rad(mapRotDeg)
     local cosR, sinR = math.cos(mapRotRad), math.sin(mapRotRad)
@@ -365,11 +436,10 @@ local function drawMinimap(canvas, pc, pawn)
         return cx + rx, cy + ry
     end
 
-    -- Soft dark backing inside viewport
+    -- Soft dark backing
     if mode == 1 then
         drawRect(canvas, x0 + innerPad, y0 + innerPad, innerSize, innerSize, 0.05, 0.06, 0.07, 0.94)
     else
-        -- Circular backing using rounded frame or dark disc strips
         local strips = 18
         for s = -strips, strips do
             local fy = (s / strips) * innerHalf
@@ -378,7 +448,7 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Draw real built-in Icarus 8x8 terrain tiles (rotated 90 deg CW per tile texture)
+    -- Built-in Icarus 8x8 terrain tiles
     local uC, vC = worldToGrid(loc.X, loc.Y)
     local rTiles = radiusCm / TILE_SIZE
     local u0, u1 = uC - rTiles, uC + rTiles
@@ -404,7 +474,6 @@ local function drawMinimap(canvas, pc, pawn)
                     if mode == 1 then
                         local dcx = drawX + tileW * 0.5
                         local dcy = drawY + tileH * 0.5
-                        -- Texture is stored rotated 90 deg CCW -> UV map (u = y, v = 1 - x), draw rotated +90 deg CW
                         canvas:K2_DrawTexture(
                             tex,
                             { X = dcx - tileH * 0.5, Y = dcy - tileW * 0.5 },
@@ -417,7 +486,6 @@ local function drawMinimap(canvas, pc, pawn)
                             { X = 0.5, Y = 0.5 }
                         )
                     else
-                        -- True circular clip: draw thin horizontal strips clipped to circle chord
                         local stripH = 6.0
                         local syStart = math.max(drawY, cy - innerHalf)
                         local syEnd   = math.min(drawY + tileH, cy + innerHalf)
@@ -441,12 +509,11 @@ local function drawMinimap(canvas, pc, pawn)
                                     local sty0 = ty0 + fy0 * (ty1 - ty0)
                                     local sty1 = ty0 + fy1 * (ty1 - ty0)
                                     local sw = sx1 - sx0
-                                    local sh = (sNext - sy) + 0.6 -- tiny overlap hides seams
+                                    local sh = (sNext - sy) + 0.6
                                     local scx = (sx0 + sx1) * 0.5
-                                    local scy = sMid
                                     canvas:K2_DrawTexture(
                                         tex,
-                                        { X = scx - sh * 0.5, Y = scy - sw * 0.5 },
+                                        { X = scx - sh * 0.5, Y = sMid - sw * 0.5 },
                                         { X = sh, Y = sw },
                                         { X = sty0, Y = 1.0 - stx1 },
                                         { X = sty1 - sty0, Y = stx1 - stx0 },
@@ -486,7 +553,6 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Helper clip check
     local maxR = innerHalf - 8
     local function insideBounds(sx, sy)
         if mode == 1 then
@@ -498,7 +564,7 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Caves (Tier 1-3)
+    -- Caves (Tier 1-3 high-contrast medallions)
     if showCaves and currentTerrain then
         local caveKey = TERRAIN_TO_CAVE_KEY[currentTerrain]
         local list = caveKey and cavesByMap[caveKey]
@@ -516,12 +582,10 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Teammate arrows (real in-game player icon tinted cyan, fallback mate_arrow.png)
-    local localName = getPlayerName(pc.PlayerState)
-    local mates = collectTeammates(pc, localName)
+    -- Teammate arrows (real in-game player icon tinted cyan)
     local gameArrow = getGamePlayerArrow()
     local mateTex = gameArrow or getPng(pc, "mate_arrow")
-    for _, m in ipairs(mates) do
+    for _, m in ipairs(teammates) do
         local sx, sy = worldToScreen(m.X, m.Y)
         if insideBounds(sx, sy) then
             local mAngle = (m.Yaw or 0.0) + 90.0 + mapRotDeg
@@ -533,30 +597,26 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Sync ALL real-map IcarusMapIconComponent highlights (beacons, drop pods, ore veins, objectives, etc.)
-    if #mapIcons > 0 then
-        for _, ic in ipairs(mapIcons) do
-            local sx, sy = worldToScreen(ic.X, ic.Y)
-            if insideBounds(sx, sy) then
-                if ic.kind == "waypoint" then
-                    drawTexCentered(canvas, getPng(pc, "waypoint_pin"), sx, sy - 5, 14, 14, 0, 1, 1, 1, 1)
-                elseif ic.kind == "beacon" then
-                    drawTexCentered(canvas, getPng(pc, "beacon_pin"), sx, sy - 5, 14, 14, 0, 1, 1, 1, 1)
-                elseif ic.kind == "droppod" then
-                    drawTexCentered(canvas, getPng(pc, "droppod_pin"), sx, sy, 15, 15, 0, 1, 1, 1, 1)
-                elseif ic.kind == "ore" then
-                    local oTex = ic.oreIcon and getPng(pc, "ore_" .. ic.oreIcon) or getPng(pc, "ore_pin")
-                    drawTexCentered(canvas, oTex, sx, sy, 20, 20, 0, 1, 1, 1, 1)
-                elseif ic.kind == "camp" then
-                    drawRect(canvas, sx - 3.5, sy - 3.5, 7, 7, 1.0, 0.58, 0.16, 0.95)
-                else
-                    drawRect(canvas, sx - 3, sy - 3, 6, 6, 0.96, 0.85, 0.45, 0.9)
-                end
+    -- Synced real-map icons (beacons, drop pods, per-ore deep mines, camps)
+    for _, ic in ipairs(mapIcons) do
+        local sx, sy = worldToScreen(ic.X, ic.Y)
+        if insideBounds(sx, sy) then
+            if ic.kind == "waypoint" then
+                drawTexCentered(canvas, getPng(pc, "waypoint_pin"), sx, sy - 5, 14, 14, 0, 1, 1, 1, 1)
+            elseif ic.kind == "beacon" then
+                drawTexCentered(canvas, getPng(pc, "beacon_pin"), sx, sy - 5, 14, 14, 0, 1, 1, 1, 1)
+            elseif ic.kind == "droppod" then
+                drawTexCentered(canvas, getPng(pc, "droppod_pin"), sx, sy, 15, 15, 0, 1, 1, 1, 1)
+            elseif ic.kind == "ore" then
+                local oTex = ic.oreIcon and getPng(pc, "ore_" .. ic.oreIcon) or getPng(pc, "ore_pin")
+                drawTexCentered(canvas, oTex, sx, sy, 20, 20, 0, 1, 1, 1, 1)
+            elseif ic.kind == "camp" then
+                drawRect(canvas, sx - 3.5, sy - 3.5, 7, 7, 1.0, 0.58, 0.16, 0.95)
             end
         end
     end
 
-    -- In-game map pings / waypoints (globally replicated IcarusWaypointActor)
+    -- Globally replicated map pings (clamped to edge when far)
     if #waypoints > 0 then
         local pinTex = getPng(pc, "waypoint_pin")
         for _, wp in ipairs(waypoints) do
@@ -564,7 +624,6 @@ local function drawMinimap(canvas, pc, pawn)
             if insideBounds(sx, sy) then
                 drawTexCentered(canvas, pinTex, sx, sy - 6, 16, 16, 0, 1, 1, 1, 1)
             else
-                -- Clamp far ping neatly to edge so you still see direction
                 local dx, dy = sx - cx, sy - cy
                 local dist = math.sqrt(dx * dx + dy * dy)
                 if dist > 0.01 then
@@ -572,8 +631,9 @@ local function drawMinimap(canvas, pc, pawn)
                     local ex = cx + (dx / dist) * edgeR
                     local ey = cy + (dy / dist) * edgeR
                     if mode == 1 then
-                        ex = math.max(x0 + innerPad + 8, math.min(x0 + sz - innerPad - 8, cx + dx * math.min(1, edgeR / math.max(math.abs(dx), math.abs(dy)))))
-                        ey = math.max(y0 + innerPad + 8, math.min(y0 + sz - innerPad - 8, cy + dy * math.min(1, edgeR / math.max(math.abs(dx), math.abs(dy)))))
+                        local scale = math.min(1, edgeR / math.max(math.abs(dx), math.abs(dy)))
+                        ex = math.max(x0 + innerPad + 8, math.min(x0 + sz - innerPad - 8, cx + dx * scale))
+                        ey = math.max(y0 + innerPad + 8, math.min(y0 + sz - innerPad - 8, cy + dy * scale))
                     end
                     drawTexCentered(canvas, pinTex, ex, ey, 14, 14, 0, 1, 1, 1, 0.9)
                 end
@@ -581,31 +641,31 @@ local function drawMinimap(canvas, pc, pawn)
         end
     end
 
-    -- Local player arrow (real in-game player icon from Icarus, fallback player_arrow.png)
+    -- Local player arrow
     local playerTex = gameArrow or getPng(pc, "player_arrow")
     local selfAngle = rotateMap and 0.0 or (yaw + 90.0)
     drawTexCentered(canvas, playerTex, cx, cy, 20, 20, selfAngle, 1, 1, 1, 1)
 
-    -- Gold-trimmed dark charcoal frame (square or round)
+    -- Gold-trimmed dark charcoal frame
     local frameName = (mode == 2) and "T_MinimapRing" or "T_MinimapSquareFrame"
-    local frameTex = getPng(pc, frameName)
-    drawTexCentered(canvas, frameTex, cx, cy, sz, sz, 0, 1, 1, 1, 1)
+    drawTexCentered(canvas, getPng(pc, frameName), cx, cy, sz, sz, 0, 1, 1, 1, 1)
 
-    -- Red circular 'N' badge on outer ring (rotates when camera-aligned!)
-    local nBadge = getPng(pc, "north_badge")
+    -- Red circular 'N' badge
     local nRad = math.rad(-90.0 + mapRotDeg)
     local nDist = (mode == 2) and (half - 6) or (half - 5)
-    local nx = cx + math.cos(nRad) * nDist
-    local ny = cy + math.sin(nRad) * nDist
-    drawTexCentered(canvas, nBadge, nx, ny, 20, 20, 0, 1, 1, 1, 1)
+    drawTexCentered(canvas, getPng(pc, "north_badge"), cx + math.cos(nRad) * nDist, cy + math.sin(nRad) * nDist, 20, 20, 0, 1, 1, 1, 1)
 end
 
 local hookedPaths = {}
-local lastDiagWorld = ""
-local lastDiagReason = ""
 
 local function onDrawHUD(ctx)
     if mode == 0 then return end
+    local now = os.clock()
+    if now < drawPausedUntil then return end
+    -- Guard against double-draw if both base AHUD and BP_TreeHUD fire on the same frame
+    if (now - lastDrawClock) < 0.002 then return end
+    lastDrawClock = now
+
     local ok, err = pcall(function()
         local h = ctx:get()
         if not valid(h) then return end
@@ -614,68 +674,60 @@ local function onDrawHUD(ctx)
         local pc = getLocalPC()
         if not pc then return end
         local worldName = getWorldName(pc)
-        if worldName ~= lastDiagWorld then
-            lastDiagWorld = worldName
-            print("[ServerMinimapClient] [DIAG] World: " .. tostring(worldName))
-        end
         if isMenuWorld(worldName) then return end
         ensureTerrain(worldName)
-        if not currentTerrain or not tilePath then
-            if lastDiagReason ~= "no_terrain" then
-                lastDiagReason = "no_terrain"
-                print("[ServerMinimapClient] [DIAG] Waiting for terrain match on: " .. tostring(worldName))
-            end
-            return
-        end
+        if not currentTerrain or not tilePath then return end
 
         local okW, world = pcall(function() return pc:GetWorld() end)
         if not okW or not valid(world) then return end
-        local gs = world.GameState
-        if not valid(gs) then
-            if lastDiagReason ~= "no_gs" then
-                lastDiagReason = "no_gs"
-                print("[ServerMinimapClient] [DIAG] Waiting for GameState...")
-            end
-            return
-        end
-        if not valid(pc.PlayerState) then
-            if lastDiagReason ~= "no_ps" then
-                lastDiagReason = "no_ps"
-                print("[ServerMinimapClient] [DIAG] Waiting for PlayerState...")
-            end
-            return
-        end
+        if not valid(world.GameState) then return end
+        if not valid(pc.PlayerState) then return end
 
         local pawn = pc.AcknowledgedPawn or pc.Pawn
-        if not valid(pawn) then
-            if lastDiagReason ~= "no_pawn" then
-                lastDiagReason = "no_pawn"
-                print("[ServerMinimapClient] [DIAG] Waiting for Pawn...")
-            end
-            return
+        if not valid(pawn) then return end
+
+        if now >= nextMateAt then
+            nextMateAt = now + 0.5
+            pcall(refreshTeammates, pc)
         end
-        if lastDiagReason ~= "drawing" then
-            lastDiagReason = "drawing"
-            print("[ServerMinimapClient] Drawing minimap on " .. tostring(currentTerrain))
+        if now >= nextScanAt then
+            nextScanAt = now + 1.5
+            pcall(refreshWorldIcons)
         end
+
         drawMinimap(canvas, pc, pawn)
     end)
+
     if not ok then
-        print("[ServerMinimapClient] Draw error: " .. tostring(err))
+        drawErrors = drawErrors + 1
+        if drawErrors <= 3 then
+            print("[ServerMinimapClient] Draw error: " .. tostring(err))
+        end
+        if drawErrors >= 20 then
+            drawErrors = 0
+            drawPausedUntil = now + 5.0
+            print("[ServerMinimapClient] Paused minimap for 5s after repeated errors.")
+        end
     end
 end
 
 local function hookPath(path)
     if hookedPaths[path] then return end
-    local ok = pcall(RegisterHook, path, onDrawHUD)
-    if ok then
+    if pcall(RegisterHook, path, onDrawHUD) then
         hookedPaths[path] = true
         print("[ServerMinimapClient] Hooked: " .. path)
     end
 end
 
--- Hook both base AHUD and any Blueprint HUD subclass (MainMenu vs In-Game differ!)
-local function tryHookHUD(hud)
+local function bpHooked()
+    for path in pairs(hookedPaths) do
+        if path:sub(1, 6) == "/Game/" then return true end
+    end
+    return false
+end
+
+local function tryHookHUD()
+    local hud = FindFirstOf("HUD")
     if valid(hud) then
         local okF, full = pcall(function() return hud:GetClass():GetFullName() end)
         if okF and type(full) == "string" then
@@ -688,6 +740,14 @@ local function tryHookHUD(hud)
     hookPath("/Script/Engine.HUD:ReceiveDrawHUD")
 end
 
+-- Install HUD hook with ExecuteWithDelay (stops completely once BP HUD is hooked; no permanent background thread)
+local function hookLoop()
+    if bpHooked() then return end
+    ExecuteInGameThread(function() pcall(tryHookHUD) end)
+    ExecuteWithDelay(3000, hookLoop)
+end
+ExecuteWithDelay(3000, hookLoop)
+
 -- Safety hooks for level transitions
 RegisterHook("/Script/Engine.PlayerController:ClientRestart", function()
     resetCaches()
@@ -697,7 +757,7 @@ RegisterInitGameStatePostHook(function()
     resetCaches()
 end)
 
--- Hotkeys (MaximumMiniMaps layout)
+-- Hotkeys
 RegisterKeyBind(config.cycleShapeKey, function()
     if mode == 1 then mode = 2
     elseif mode == 2 then mode = 0
@@ -732,108 +792,4 @@ RegisterKeyBind(config.toggleCaves, function()
     showCaves = not showCaves
 end)
 
-local function classifyIconRow(rowName)
-    local r = string.lower(rowName or "")
-    if r == "" or r == "none" then return "skip" end
-    if r == "waypoint" or r:find("ping") then return "waypoint" end
-    if r == "portable_beacon" or r:find("beacon") then return "beacon" end
-    if r == "dropship" or r:find("pod") then return "droppod" end
-    if r == "deepveinoredeposit" or r:find("drill") then return "ore" end
-    if r:find("bed") or r:find("campfire") or r:find("respawn") then return "camp" end
-    -- Skip noisy/hidden world actors: Grid, Creature, Mount, OilGeyser, Metaresource_New, WorldBoss_*, Player, None
-    return "skip"
-end
-
--- Keep scanning HUD classes across map changes & sync real-map pings + icons every 1s
-LoopAsync(1000, function()
-    ExecuteInGameThread(function()
-        local hud = FindFirstOf("HUD")
-        if valid(hud) then
-            tryHookHUD(hud)
-        end
-
-        local list = {}
-        local okWps, wps = pcall(FindAllOf, "IcarusWaypointActor")
-        if okWps and wps then
-            for _, wp in ipairs(wps) do
-                if valid(wp) then
-                    local okL, loc = pcall(function() return wp:K2_GetActorLocation() end)
-                    if okL and loc then
-                        table.insert(list, { X = loc.X, Y = loc.Y })
-                    end
-                end
-            end
-        end
-        waypoints = list
-
-        local icons = {}
-        local okIc, comps = pcall(FindAllOf, "IcarusMapIconComponent")
-        if okIc and comps then
-            for _, comp in ipairs(comps) do
-                if valid(comp) then
-                    local row = ""
-                    local okR, rn = pcall(function() return comp.MapIconData.RowName:ToString() end)
-                    if okR and type(rn) == "string" then row = rn end
-                    local kind = classifyIconRow(row)
-                    if kind ~= "skip" then
-                        -- Respect hidden/undiscovered map icons if property is exposed
-                        local visible = true
-                        local okV, bv = pcall(function() return comp.bIsVisible end)
-                        if okV and bv == false then visible = false end
-                        local okS, bs = pcall(function() return comp.bShowOnMap end)
-                        if okS and bs == false then visible = false end
-                        local okH, bh = pcall(function() return comp.bHidden end)
-                        if okH and bh == true then visible = false end
-                        if not visible then
-                            -- Skip undiscovered/hidden icon
-                        else
-                        local loc = nil
-                        local okOwner, owner = pcall(function() return comp:GetOwner() end)
-                        if okOwner and valid(owner) then
-                            local okL, l = pcall(function() return owner:K2_GetActorLocation() end)
-                            if okL and l then loc = l end
-                        end
-                        if not loc then
-                            local okCL, cl = pcall(function() return comp:K2_GetComponentLocation() end)
-                            if okCL and cl then loc = cl end
-                        end
-                        if loc then
-                            if row ~= "" and not loggedRows[row] then
-                                loggedRows[row] = true
-                                print("[ServerMinimapClient] MapIcon RowName: " .. row .. " -> " .. kind)
-                            end
-                            -- Skip duplicates within 250cm of an existing IcarusWaypointActor
-                            local dup = false
-                            if kind == "waypoint" then
-                                for _, wp in ipairs(list) do
-                                    local dx, dy = loc.X - wp.X, loc.Y - wp.Y
-                                    if (dx * dx + dy * dy) < (250 * 250) then dup = true; break end
-                                end
-                            end
-                            local oreIcon = nil
-                            if kind == "ore" and okOwner and valid(owner) then
-                                local okT, tn = pcall(function() return owner.Type.RowName:ToString() end)
-                                if okT and type(tn) == "string" and tn ~= "" and tn ~= "None" then
-                                    local key = string.lower(tn)
-                                    oreIcon = ORE_ALIAS[key]
-                                    if not loggedRows["ore:" .. tn] then
-                                        loggedRows["ore:" .. tn] = true
-                                        print("[ServerMinimapClient] DeepMine ore: " .. tn .. " -> " .. tostring(oreIcon or "fallback"))
-                                    end
-                                end
-                            end
-                            if not dup then
-                                table.insert(icons, { X = loc.X, Y = loc.Y, kind = kind, row = row, oreIcon = oreIcon })
-                            end
-                        end
-                        end
-                    end
-                end
-            end
-        end
-        mapIcons = icons
-    end)
-    return false
-end)
-
-print("[ServerMinimapClient] Loaded (MaximumMiniMaps-style HUD + built-in 8x8 tiles + 707 caves).")
+print("[ServerMinimapClient] Loaded v1.2.0 (crash-safe on-thread HUD).")

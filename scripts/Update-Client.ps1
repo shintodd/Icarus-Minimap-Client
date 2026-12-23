@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Updates ServerMinimapClient directly from GitHub raw URLs (no re-downloading zips).
+    Updates ServerMinimapClient directly from GitHub raw URLs and repairs UE4SS-settings.ini (no BOM).
 #>
 param(
     [string]$Repo   = "shintodd/Icarus-Minimap-Client",
@@ -9,7 +9,13 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$RawBase = "https://raw.githubusercontent.com/$Repo/$Branch"
+$RawBase   = "https://raw.githubusercontent.com/$Repo/$Branch"
+$Utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+
+function Write-LinesNoBom([string]$Path, [string[]]$Lines) {
+    $text = ($Lines -join "`r`n") + "`r`n"
+    [System.IO.File]::WriteAllText($Path, $text, $Utf8NoBom)
+}
 
 function Find-IcarusRoot {
     $candidates = @()
@@ -46,9 +52,38 @@ $IcarusRoot = Find-IcarusRoot
 if (-not $IcarusRoot) {
     $IcarusRoot = Read-Host "Enter Icarus install folder (containing Icarus\Binaries\Win64)"
 }
-$DstMod = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Binaries\Win64\ue4ss\Mods\ServerMinimapClient")
-if (-not (Test-Path (Split-Path $DstMod -Parent))) {
-    throw "RE-UE4SS Mods folder not found at $(Split-Path $DstMod -Parent). Run Setup-1Click.bat first."
+$Ue4ssDir = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Binaries\Win64\ue4ss")
+$ModsDir  = [System.IO.Path]::Combine($Ue4ssDir, "Mods")
+$DstMod   = [System.IO.Path]::Combine($ModsDir, "ServerMinimapClient")
+if (-not (Test-Path $ModsDir)) {
+    throw "RE-UE4SS Mods folder not found at $ModsDir. Run Setup-1Click.bat first."
+}
+
+# Always repair UE4SS-settings.ini & mods.txt (strip BOM, disable bUseUObjectArrayCache)
+$IniPath = [System.IO.Path]::Combine($Ue4ssDir, "UE4SS-settings.ini")
+if (Test-Path $IniPath) {
+    $rawIni = [System.IO.File]::ReadAllText($IniPath).TrimStart([char]0xFEFF)
+    $lines = $rawIni -split "\r?\n" | ForEach-Object {
+        if ($_ -match "^\s*bUseUObjectArrayCache\s*=") { "bUseUObjectArrayCache = false" }
+        elseif ($_ -match "^\s*EnableHotReloadSystem\s*=") { "EnableHotReloadSystem = 1" }
+        elseif ($_ -match "^\s*ConsoleEnabled\s*=") { "ConsoleEnabled = 0" }
+        elseif ($_ -match "^\s*GuiConsoleEnabled\s*=") { "GuiConsoleEnabled = 0" }
+        else { $_ }
+    }
+    Write-LinesNoBom $IniPath $lines
+}
+
+$ModsTxt = [System.IO.Path]::Combine($ModsDir, "mods.txt")
+if (Test-Path $ModsTxt) {
+    $rawMods = [System.IO.File]::ReadAllText($ModsTxt).TrimStart([char]0xFEFF)
+    $updated = $rawMods -split "\r?\n" | ForEach-Object {
+        if ($_ -match "^\s*(CheatManagerEnablerMod|ConsoleCommandsMod|ConsoleEnablerMod)\s*:\s*1") {
+            $_ -replace ":\s*1", ": 0"
+        } else {
+            $_
+        }
+    }
+    Write-LinesNoBom $ModsTxt $updated
 }
 
 $manifestUrl = "$RawBase/manifest.json"
@@ -59,7 +94,7 @@ $manifest = $manifestRaw.TrimStart([char]0xFEFF) | ConvertFrom-Json
 $verFile = [System.IO.Path]::Combine($DstMod, ".version")
 $localVer = if (Test-Path $verFile) { (Get-Content $verFile -Raw).Trim() } else { "" }
 if (-not $Force -and $localVer -and $localVer -eq $manifest.version) {
-    Write-Host "Already up to date (v$localVer)." -ForegroundColor Green
+    Write-Host "Already up to date (v$localVer). Repaired UE4SS config." -ForegroundColor Green
     exit 0
 }
 
@@ -74,22 +109,10 @@ foreach ($relPath in $manifest.files) {
     Invoke-WebRequest -Uri $url -OutFile $destFile -UseBasicParsing -Headers @{ "Cache-Control" = "no-cache" }
     $count++
 }
-[System.IO.File]::WriteAllText($verFile, $manifest.version, (New-Object System.Text.UTF8Encoding($false)))
+[System.IO.File]::WriteAllText($verFile, $manifest.version, $Utf8NoBom)
 
-# Ensure hot reload is enabled
-$IniPath = [System.IO.Path]::Combine((Split-Path (Split-Path $DstMod -Parent) -Parent), "UE4SS-settings.ini")
-if (Test-Path $IniPath) {
-    $ini = Get-Content $IniPath | ForEach-Object {
-        if ($_ -match "^\s*EnableHotReloadSystem\s*=") { "EnableHotReloadSystem = 1" } else { $_ }
-    }
-    $ini | Set-Content $IniPath -Encoding UTF8
-}
-
-# Remove legacy pak if present
 $OldPak = [System.IO.Path]::Combine($IcarusRoot, "Icarus\Content\Paks\mods\ServerMinimap_P.pak")
-if (Test-Path $OldPak) {
-    Remove-Item $OldPak -Force
-}
+if (Test-Path $OldPak) { Remove-Item $OldPak -Force }
 
-Write-Host "Updated $count files -> $DstMod" -ForegroundColor Green
-Write-Host "If Icarus is running, press Ctrl + R in-game to hot-reload." -ForegroundColor Cyan
+Write-Host "Updated $count files -> $DstMod (v$($manifest.version))" -ForegroundColor Green
+Write-Host "If Icarus is running, press Ctrl + R in-game (or restart once if UE4SS-settings.ini changed)." -ForegroundColor Cyan
